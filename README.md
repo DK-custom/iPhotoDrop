@@ -34,7 +34,7 @@ py -3.12 -m venv .venv
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-Результат — `dist-installer\iPhotoDrop-Setup-1.0.0.exe`. Чтобы вложить драйвер Apple в установщик, распакуйте пакет из каталога (`AppleUsb.inf`, `appleusb.cat`, `*.sys`, `*.dll`) в `installer\driver\` — драйвер проприетарный, поэтому в репозитории его нет. Без него установщик собирается и полагается на Windows Update.
+Результат — `dist-installer\iPhotoDrop-Setup-1.1.0.exe`. Чтобы вложить драйвер Apple в установщик, распакуйте пакет из каталога (`AppleUsb.inf`, `appleusb.cat`, `*.sys`, `*.dll`) в `installer\driver\` — драйвер проприетарный, поэтому в репозитории его нет. Без него установщик собирается и полагается на Windows Update.
 
 ## Структура
 
