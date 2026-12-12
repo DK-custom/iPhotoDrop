@@ -42,6 +42,47 @@ def friendly_error(e: BaseException) -> str:
     return text or f"{name}: {e}"
 
 
+
+APPLE_DEVICES = "AppleInc.AppleDevices_nzyj5cx40ttqa"
+
+
+def usbmuxd_up() -> bool:
+    """Отвечает ли служба связи с iPhone (Apple Devices / iTunes) на 127.0.0.1:27015."""
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", 27015), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+STARTUP_KEY = (r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel"
+               rf"\SystemAppData\{APPLE_DEVICES}\AppleInc.AppleDevices.AppleMobileDeviceLauncher")
+
+
+def ensure_apple_autostart() -> bool:
+    """Служба «Устройств Apple» — их программа автозагрузки (не служба Windows): стартует при входе в систему.
+    Если её отключили в «Автозагрузке», включаем снова (State: 0/1 — выключена, 2 — включена).
+    Возвращает True, если пришлось включать — тогда служба заработает после следующего входа в Windows."""
+    import winreg
+    aliases = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps")
+    if not os.path.exists(os.path.join(aliases, "AppleDevices.exe")):
+        return False
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0,
+                                winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+            try:
+                state = winreg.QueryValueEx(k, "State")[0]
+            except FileNotFoundError:
+                return False                              # ещё не регистрировалась — включена по умолчанию
+            if state in (0, 1):
+                winreg.SetValueEx(k, "State", 0, winreg.REG_DWORD, 2)
+                winreg.SetValueEx(k, "UserEnabledStartupOnce", 0, winreg.REG_DWORD, 1)
+                return True
+    except OSError:
+        pass
+    return False
+
 class Device:
     def __init__(self):
         self.loop = asyncio.new_event_loop()

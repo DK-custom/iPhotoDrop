@@ -1,6 +1,7 @@
 """iPhone Фото — просмотр и копирование фото/видео с iPhone на ПК (через службы Apple, AFC)."""
 from __future__ import annotations
 
+import asyncio
 import io
 import os
 import sys
@@ -12,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from PySide6.QtCore import (QAbstractListModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QPointF, QRect, QRectF,
                             QSettings, QSize, Qt, QTimer, Signal)
 from PySide6.QtCore import QMimeData, QUrl
-from PySide6.QtGui import (QAction, QColor, QDrag, QFont, QGuiApplication, QIcon, QImage, QKeySequence,
+from PySide6.QtGui import (QAction, QColor, QDrag, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QTransform,
                            QPainter, QPainterPath, QPalette, QPen, QPixmap)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem, QMainWindow,
@@ -20,7 +21,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from device import Cancelled, Device, friendly_error  # noqa: E402
+from device import Cancelled, Device, ensure_apple_autostart, friendly_error, usbmuxd_up  # noqa: E402
+from rotate import can_rotate, rotate_file  # noqa: E402
 from library import Asset, Manifest, model_info, month_label, target_path  # noqa: E402
 
 APP = "iPhotoDrop"
@@ -122,7 +124,8 @@ class AssetModel(QAbstractListModel):
             pm = self.thumbs.get(a.key)
             if pm is not None:
                 self.thumbs.move_to_end(a.key)
-                return pm
+                q = self.win.rot.get(a.key)
+                return pm.transformed(QTransform().rotate(90 * q)) if q else pm
             if a.key not in self.pending and self.win.device.afc is not None:
                 self.pending.add(a.key)
                 self.win.device.request_thumb_threadsafe(a, self.win.on_thumb_bytes)
@@ -426,6 +429,30 @@ def phone_pixmap(kind: str, color: str, h: int = 46, dpr: float = 1.0) -> QPixma
     return pm
 
 
+def remove_soon(path: str, tries: int = 40) -> None:
+    """Удалить файл; если он ещё занят (Проводник дописывает) — повторять каждые 0,25 с до 10 с."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        if tries > 0:
+            QTimer.singleShot(250, lambda: remove_soon(path, tries - 1))
+
+
+def cleanup_temp() -> None:
+    """Временные копии кнопки «Открыть» и забытые метки перетаскивания."""
+    root = os.path.join(tempfile.gettempdir(), "iPhoneImport")
+    for d in (root, os.path.join(root, "drop")):
+        for n in (os.listdir(d) if os.path.isdir(d) else []):
+            path = os.path.join(d, n)
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                except OSError:       # открыт в просмотрщике — удалим при следующем запуске
+                    pass
+
+
 # ---------------- окно ----------------
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -441,6 +468,9 @@ class MainWindow(QMainWindow):
         self.state = "idle"            # idle | connecting | loading | ready
         self.cancel_export = False
         self.exporting = False
+        self.rot: dict[str, int] = {}        # ключ файла → четверти по часовой; применяется к копии
+        self.autostart_fixed = ensure_apple_autostart()   # служба Apple должна стартовать с Windows
+        cleanup_temp()
         self.preview_token = 0
         self.month = None
         dark = QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
@@ -590,6 +620,12 @@ class MainWindow(QMainWindow):
         self.btn_open = QPushButton("Открыть", objectName="flat")
         self.btn_open.setToolTip("Скачать во временную папку и открыть в программе по умолчанию")
         row.addWidget(self.btn_open)
+        self.btn_rot_l = QPushButton("↶", objectName="flat", toolTip="Повернуть влево (Ctrl+Shift+R) — применится к копии")
+        self.btn_rot_r = QPushButton("↷", objectName="flat", toolTip="Повернуть вправо (Ctrl+R) — применится к копии")
+        for b in (self.btn_rot_l, self.btn_rot_r):
+            b.setStyleSheet("font-size:17pt; padding:0px 6px;")   # общий стиль кнопок задаёт мелкий шрифт
+            b.setFixedWidth(44)
+            row.addWidget(b)
         row.addStretch(1)
         pl.addLayout(row)
         self.split.addWidget(pv)
@@ -603,7 +639,7 @@ class MainWindow(QMainWindow):
         bl.setContentsMargins(16, 10, 16, 10)
         self.sel_label = QLabel("", objectName="selInfo")
         bl.addWidget(self.sel_label, 1)
-        self.progress = QProgressBar(textVisible=False, maximumWidth=220, maximumHeight=8)
+        self.progress = QProgressBar(textVisible=True, minimumWidth=280, maximumWidth=440, fixedHeight=20, format="%p%")
         self.progress.hide()
         bl.addWidget(self.progress)
         self.btn_cancel = QPushButton("Отмена", objectName="flat")
@@ -679,9 +715,15 @@ class MainWindow(QMainWindow):
                        triggered=self.copy_to_clipboard)
         export_sel = QAction("Экспорт выбранных в папку назначения", self,
                              triggered=lambda: self.export(self.assets_for_transfer()))
-        self.addActions([sel_all, copy])
+        rot_r = QAction("Повернуть вправо", self, shortcut=QKeySequence("Ctrl+R"), triggered=lambda: self.rotate_selected(1))
+        rot_l = QAction("Повернуть влево", self, shortcut=QKeySequence("Ctrl+Shift+R"), triggered=lambda: self.rotate_selected(3))
+        sep = QAction(self)
+        sep.setSeparator(True)
+        self.btn_rot_r.clicked.connect(rot_r.trigger)
+        self.btn_rot_l.clicked.connect(rot_l.trigger)
+        self.addActions([sel_all, copy, rot_r, rot_l])
         self.grid.setContextMenuPolicy(Qt.ActionsContextMenu)
-        self.grid.addActions([copy, export_sel])
+        self.grid.addActions([copy, export_sel, sep, rot_l, rot_r])
         self._clip = None
         self._clip_timer = QTimer(self, timeout=self._clip_tick)
         QApplication.clipboard().dataChanged.connect(self._clip_changed)
@@ -721,8 +763,8 @@ class MainWindow(QMainWindow):
             QPushButton#flat:hover {{ background:{c['hover']}; }}
             QPushButton#primary {{ border:none; border-radius:7px; padding:6px 16px; background:{c['accent']}; color:white; font-weight:600; }}
             QPushButton#primary:disabled, QPushButton#flat:disabled {{ background:{c['cell']}; color:{c['sub']}; }}
-            QProgressBar {{ background:{c['cell']}; border:none; border-radius:4px; }}
-            QProgressBar::chunk {{ background:{c['accent']}; border-radius:4px; }}
+            QProgressBar {{ background:{c['cell']}; border:none; border-radius:10px; color:{c['text']}; font-weight:600; text-align:center; }}
+            QProgressBar::chunk {{ background:{c['accent']}; border-radius:10px; }}
             QSplitter::handle {{ background:{c['line']}; width:1px; }}
             QStatusBar {{ background:{c['side']}; color:{c['sub']}; border-top:1px solid {c['line']}; min-height:28px; }}
             QStatusBar::item {{ border:none; }}
@@ -755,6 +797,11 @@ class MainWindow(QMainWindow):
 
     def on_connect_failed(self, msg):
         self.state = "idle"
+        if not usbmuxd_up():
+            msg = ("Служба Apple не запущена. Она стартует при входе в Windows — выйдите из системы и войдите снова "
+                   "(или откройте «Устройства Apple»).")
+            if self.autostart_fixed:
+                msg = "Автозапуск службы Apple был выключен — включил. " + msg
         self.dev_name.setText("Нет устройства")
         self.set_dev_icon("island", False)
         self.dev_sub.setText(msg)
@@ -945,6 +992,8 @@ class MainWindow(QMainWindow):
     def show_preview(self, a: Asset | None):
         self.preview_token += 1
         self.btn_open.setEnabled(a is not None)
+        for b in (self.btn_rot_l, self.btn_rot_r):
+            b.setEnabled(a is not None and can_rotate(a.name))
         if a is None:
             self.pv_img.setPixmap(QPixmap())
             self.pv_img.setText("Выберите фото")
@@ -980,6 +1029,10 @@ class MainWindow(QMainWindow):
     def _set_preview_pixmap(self, pm):
         self._pv_pm = pm
         if pm:
+            a = self.current_asset()
+            q = self.rot.get(a.key) if a else None
+            if q:
+                pm = pm.transformed(QTransform().rotate(90 * q))
             self.pv_img.setPixmap(pm.scaled(self.pv_img.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def resizeEvent(self, e):
@@ -998,6 +1051,23 @@ class MainWindow(QMainWindow):
         self.status.showMessage(f"Загружаю {a.name} ({fmt_size(a.size)})…")
         fut = self.device.submit(self.device.copy_file(a, path, lambda n: None, lambda: False))
         fut.add_done_callback(lambda f: self.bridge.opened.emit(path) if not f.exception() else None)
+
+    def rotate_selected(self, q: int):
+        assets = self.assets_for_transfer()
+        ok = [a for a in assets if can_rotate(a.name)]
+        for a in ok:
+            v = (self.rot.get(a.key, 0) + q) % 4
+            if v:
+                self.rot[a.key] = v
+            else:
+                self.rot.pop(a.key, None)
+            self.model.refresh_row(a.key)
+        if getattr(self, "_pv_pm", None):
+            self._set_preview_pixmap(self._pv_pm)
+        if ok:
+            self.status.showMessage(f"Повёрнуто: {len(ok)} — применится к копии, на iPhone файл не меняется", 6000)
+        if len(ok) < len(assets):
+            self.status.showMessage(f"Этот формат повернуть нельзя: {len(assets) - len(ok)} файл(ов)", 6000)
 
     # ----- выбор и экспорт -----
     def selected_assets(self) -> list[Asset]:
@@ -1084,12 +1154,11 @@ class MainWindow(QMainWindow):
         folder = find_marker(c["name"])
         if folder:
             dlog(f"вставка из буфера в {folder}")
-            try:
-                os.remove(os.path.join(folder, c["name"]))
-            except OSError:
-                pass
+            remove_soon(os.path.join(folder, c["name"]))
+            c["pasted"] = True
+            self._clip_timer.stop()
             self.status.showMessage(f"Копирую в {folder}", 5000)
-            self.export(c["assets"], folder, by_month=False)   # повторная вставка в другую папку тоже сработает
+            self.export(c["assets"], folder, by_month=False)
 
     def _clip_changed(self):
         # Windows сообщает об изменении буфера с задержкой — в том числе о нашей же записи,
@@ -1097,22 +1166,22 @@ class MainWindow(QMainWindow):
         c = getattr(self, "_clip", None)
         if not c:
             return
-        mime = QApplication.clipboard().mimeData()
-        ours = mime is not None and any(os.path.normcase(u.toLocalFile()) == os.path.normcase(c["marker"])
-                                        for u in mime.urls())
-        if not ours:
+        if not self._clipboard_is_ours(c):
             dlog("буфер изменён другим приложением — ожидание вставки остановлено")
             self.stop_clip_watch()
+
+    @staticmethod
+    def _clipboard_is_ours(c) -> bool:
+        mime = QApplication.clipboard().mimeData()
+        return mime is not None and any(os.path.normcase(u.toLocalFile()) == os.path.normcase(c["marker"])
+                                        for u in mime.urls())
 
     def stop_clip_watch(self):
         self._clip_timer.stop()
         c = getattr(self, "_clip", None)
         self._clip = None
         if c:
-            try:
-                os.remove(c["marker"])
-            except OSError:
-                pass
+            remove_soon(c["marker"])
 
     def start_drag(self):
         assets = self.assets_for_transfer()
@@ -1141,10 +1210,7 @@ class MainWindow(QMainWindow):
             dlog(f"поиск метки: {folder!r}; окна: {explorer_folders()}")
         if folder:
             for p in (os.path.join(folder, name), marker):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+                remove_soon(p)
             self.status.showMessage(f"Копирую в {folder}", 5000)
             self.export(assets, folder, by_month=False)
         elif time.time() - t0 < 5:
@@ -1203,6 +1269,7 @@ class MainWindow(QMainWindow):
             return
         self.exporting = True
         self.cancel_export = False
+        self.rot_failed = []
         self.export_total = total
         self.export_started = time.time()
         self.progress.setRange(0, 1000)
@@ -1231,6 +1298,12 @@ class MainWindow(QMainWindow):
                         done_bytes += n
                         self.bridge.export_progress.emit(i, len(assets), None, done_bytes)
                     await self.device.copy_file(a, dst, on_bytes, lambda: self.cancel_export)
+                    q = self.rot.get(a.key)
+                    if q:
+                        try:
+                            await asyncio.to_thread(rotate_file, dst, q)
+                        except Exception as e:      # копия цела, просто не повёрнута
+                            self.rot_failed.append(f"{a.name} ({e})")
                 else:
                     done_bytes += a.size
                 if manifest is not None:
@@ -1263,6 +1336,13 @@ class MainWindow(QMainWindow):
         self.btn_cancel.hide()
         el = max(time.time() - self.export_started, 0.01)
         msg = f"Скопировано файлов: {copied} за {el:.0f} с."
+        if self.rot_failed:
+            msg += f" Не удалось повернуть: {', '.join(self.rot_failed[:3])}"
+        c = getattr(self, "_clip", None)
+        if c and c.get("pasted"):        # вставка из буфера выполнена — метка больше не нужна
+            if self._clipboard_is_ours(c):
+                QApplication.clipboard().clear()
+            self.stop_clip_watch()
         self.status.showMessage(msg + (" " + err if err else ""), 15000)
         if err and err != "Остановлено.":
             QMessageBox.warning(self, APP, f"{msg}\n\n{err}\n\nЗапустите экспорт снова — уже скопированное не повторится.")
@@ -1283,6 +1363,7 @@ class MainWindow(QMainWindow):
             self.stop_clip_watch()
         self.settings.setValue("dest", self.dest)
         self.settings.setValue("geometry", self.saveGeometry())
+        cleanup_temp()
         e.accept()
 
 

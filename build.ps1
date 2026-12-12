@@ -5,6 +5,7 @@ $r = $PSScriptRoot
 function Check($what) { if ($LASTEXITCODE -ne 0) { Write-Host "ОШИБКА: $what (код $LASTEXITCODE)"; exit 1 } }
 
 & .\.venv\Scripts\python.exe tests\test_library.py; Check 'тест логики'
+& .\.venv\Scripts\python.exe tests\test_rotate.py; Check 'тест поворота'
 Remove-Item build -Recurse -Force -ErrorAction SilentlyContinue
 cmd /c ".venv\Scripts\pyinstaller.exe --noconfirm --windowed --name iPhotoDrop --icon `"$r\assets\icon.ico`" --add-data `"$r\assets\icon.ico;assets`" --paths `"$r\app`" --hidden-import win32com.client --hidden-import pythoncom --exclude-module tkinter --distpath build\dist --workpath build\work --specpath build app\main.py > build.log 2>&1"
 Check 'PyInstaller (см. build.log)'
