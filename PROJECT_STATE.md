@@ -31,7 +31,7 @@ Windows-приложение для просмотра и копирования
 
 ## Сборка
 - `powershell -File build.ps1` → `dist-installer\iPhotoDrop-Setup-1.3.1.exe` (~51 МБ; exe-папка 183 МБ). Inno Setup 6 — `%LOCALAPPDATA%\Programs\Inno Setup 6`.
-- Установщик (`installer\iPhotoDrop.iss`): приложение в Program Files, ярлыки, `setup-deps.ps1 -Mode driver` (админ; пропуск, если драйвер Apple USBDevice уже есть) и `-Mode appledevices` (от пользователя; winget msstore, иначе страница Store). Лог: `%TEMP%\iPhotoDrop-setup.log`. setup-deps.ps1 хранить в UTF-8 с BOM (PS 5.1).
+- Установщик (`installer\iPhotoDrop.iss`): приложение в Program Files, ярлыки, `setup-deps.ps1 -Mode driver` (админ; пропуск, если драйвер Apple USBDevice уже есть; если драйвер не вложен — качает CAB 538.0.0.0 с catalog.s.download.windowsupdate.com, проверяет SHA256 8AE3B300…, expand + pnputil; файлы совпадают с вложенными байт в байт, загрузка проверена 2026-12-25) и `-Mode appledevices` (от пользователя; winget msstore, иначе страница Store). Лог: `%TEMP%\iPhotoDrop-setup.log`. setup-deps.ps1 хранить в UTF-8 с BOM (PS 5.1).
 - Проверено 2026-12-07: тихая установка, ярлык, `iPhotoDrop.exe --selftest` из Program Files читает iPhone.
 - Не проверено: ветки «драйвера нет» и «Apple Devices нет» (на этом ПК всё уже стоит) — проверить на чистой машине.
 

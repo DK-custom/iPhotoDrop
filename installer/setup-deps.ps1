@@ -30,7 +30,23 @@ try {
             Where-Object { $_.ProviderName -like 'Apple*' -and $_.ClassName -eq 'USBDevice' }
         if ($have) { Log "уже есть: $($have.OriginalFileName -join ', ') $($have.Version -join ', ')"; exit 0 }
         $inf = Join-Path $PSScriptRoot 'driver\AppleUsb.inf'
-        if (-not (Test-Path $inf)) { Log 'драйвер не вложен в установщик — пропуск'; exit 0 }
+        if (-not (Test-Path $inf)) {
+            # в публичной сборке драйвера нет — качаем тот же пакет из Microsoft Update Catalog (538.0.0.0, x64)
+            $url = 'https://catalog.s.download.windowsupdate.com/d/msdownload/update/driver/drvs/2023/10/5fb262ea-d52d-46a7-9361-f3260ba57a1a_3e8075a4dded0a795131f82285e2f1a06525ebc2.cab'
+            $sha = '8AE3B3001E3733F24EF0178F149C6534F94E57D16E8A0D75647AB979E03151CA'
+            $tmp = Join-Path $env:TEMP 'iPhotoDrop-driver'
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+            $cab = Join-Path $tmp 'apple.cab'
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $cab -TimeoutSec 120
+            if ((Get-FileHash -LiteralPath $cab -Algorithm SHA256).Hash -ne $sha) { Log 'скачанный драйвер не совпал по SHA256 — пропуск'; exit 0 }
+            & expand.exe $cab "-F:*" $tmp | Out-Null
+            $inf = Join-Path $tmp 'AppleUsb.inf'
+            if (-not (Test-Path $inf)) { Log 'в скачанном пакете нет AppleUsb.inf — пропуск'; exit 0 }
+            Log 'драйвер скачан из Microsoft Update Catalog'
+        }
         $out = & pnputil.exe /add-driver $inf /install 2>&1 | Out-String
         Log "pnputil exit $LASTEXITCODE`n$out"
         exit 0
