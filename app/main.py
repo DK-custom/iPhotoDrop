@@ -10,7 +10,13 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import (QAbstractListModel, QEvent, QItemSelectionModel, QModelIndex, QObject, QPointF, QRect, QRectF,
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if __name__ == "__main__" and len(sys.argv) > 3 and sys.argv[1] == "--rotate":   # до загрузки Qt — ради скорости
+    from rotate import explorer_main
+    sys.exit(explorer_main(int(sys.argv[2]), sys.argv[3:]))
+
+from PySide6.QtCore import (QAbstractListModel, QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QObject,
+                            QPersistentModelIndex, QPointF, QRect, QRectF,
                             QSettings, QSize, Qt, QTimer, Signal)
 from PySide6.QtCore import QMimeData, QUrl
 from PySide6.QtGui import (QAction, QColor, QDrag, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QTransform,
@@ -20,8 +26,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSlider, QSplitter, QStyle,
                                QStyledItemDelegate, QVBoxLayout, QWidget)
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from device import Cancelled, Device, ensure_apple_autostart, friendly_error, usbmuxd_up  # noqa: E402
+import update  # noqa: E402
+from frames import STEPS, VideoFrames  # noqa: E402
 from rotate import can_rotate, rotate_file  # noqa: E402
 from library import Asset, Manifest, model_info, month_label, target_path  # noqa: E402
 
@@ -81,6 +88,7 @@ class Bridge(QObject):
     list_progress = Signal(int, int)
     thumb = Signal(str, object)      # bytes (JPEG) | (w, h, rgba) | None
     preview = Signal(int, object)    # (w, h, rgba) | None
+    frame = Signal(int, int, object)  # токен, шаг, (w, h, rgba) | None
     export_progress = Signal(int, int, object, float)   # файл i, всего, asset|None, байт
     export_done = Signal(int, str)
     opened = Signal(str)
@@ -308,6 +316,39 @@ class GridView(QListView):
         self.win = win
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragOnly)
+        self.anchor = QPersistentModelIndex()      # от неё считается диапазон Shift; после смены списка недействительна
+
+    def select_range(self, idx: QModelIndex, add: bool = False):
+        """Как в Проводнике: от последней плитки, выбранной без Shift, до idx; add — остальные не сбрасываются."""
+        if not self.anchor.isValid():
+            self.anchor = QPersistentModelIndex(self.currentIndex() if self.currentIndex().isValid() else idx)
+        a, b = sorted((self.anchor.row(), idx.row()))
+        sm = self.selectionModel()
+        sm.select(QItemSelection(self.model().index(a), self.model().index(b)),
+                  QItemSelectionModel.Select if add else QItemSelectionModel.ClearAndSelect)
+        sm.setCurrentIndex(idx, QItemSelectionModel.NoUpdate)
+
+    def toggle(self, idx: QModelIndex):
+        sm = self.selectionModel()
+        sm.select(idx, QItemSelectionModel.Toggle)
+        sm.setCurrentIndex(idx, QItemSelectionModel.NoUpdate)
+        self.anchor = QPersistentModelIndex(idx)
+
+    NAV = {Qt.Key_Left: QAbstractItemView.MoveLeft, Qt.Key_Right: QAbstractItemView.MoveRight,
+           Qt.Key_Up: QAbstractItemView.MoveUp, Qt.Key_Down: QAbstractItemView.MoveDown,
+           Qt.Key_Home: QAbstractItemView.MoveHome, Qt.Key_End: QAbstractItemView.MoveEnd,
+           Qt.Key_PageUp: QAbstractItemView.MovePageUp, Qt.Key_PageDown: QAbstractItemView.MovePageDown}
+
+    def keyPressEvent(self, e):
+        move = self.NAV.get(e.key())
+        if move is not None and e.modifiers() & Qt.ShiftModifier:
+            idx = self.moveCursor(move, e.modifiers())
+            if idx.isValid():
+                self.select_range(idx, bool(e.modifiers() & Qt.ControlModifier))
+            return
+        super().keyPressEvent(e)
+        if move is not None:
+            self.anchor = QPersistentModelIndex(self.currentIndex())
 
     def startDrag(self, actions):
         self.win.start_drag()
@@ -359,11 +400,14 @@ def check_rect(cell: QRect) -> QRectF:
 
 
 class CheckClicks(QObject):
-    """Клик по кружку на миниатюре отмечает/снимает файл, не сбрасывая остальные."""
+    """Кружок отмечает/снимает файл, не сбрасывая остальные; Ctrl и Shift + клик — как в Проводнике.
+    Клики с Ctrl/Shift обрабатываем сами: Qt при малейшем сдвиге мыши сбрасывал выбор или начинал перетаскивание."""
 
     def __init__(self, view: QListView):
         super().__init__(view)
         self.view = view
+        self.press = None
+        self.own = False
         view.viewport().installEventFilter(self)
         view.viewport().setMouseTracking(True)
 
@@ -371,15 +415,27 @@ class CheckClicks(QObject):
         if e.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick) and e.button() == Qt.LeftButton:
             pos = e.position().toPoint()
             idx = self.view.indexAt(pos)
-            if idx.isValid() and check_rect(self.view.visualRect(idx)).adjusted(-6, -6, 6, 6).contains(pos):
-                sm = self.view.selectionModel()
-                sm.select(idx, QItemSelectionModel.Toggle)
-                sm.setCurrentIndex(idx, QItemSelectionModel.NoUpdate)
-                return True
-            # обычный клик по уже выбранной плитке — снять с неё выбор (после отпускания, чтобы не мешать перетаскиванию)
+            circle = idx.isValid() and check_rect(self.view.visualRect(idx)).adjusted(-6, -6, 6, 6).contains(pos)
+            shift, ctrl = bool(e.modifiers() & Qt.ShiftModifier), bool(e.modifiers() & Qt.ControlModifier)
             self.press = None
+            self.own = idx.isValid() and (circle or shift or ctrl)      # до отпускания кнопки Qt клик не видит
+            if self.own:
+                self.view.setFocus(Qt.MouseFocusReason)
+                if shift:
+                    self.view.select_range(idx, add=ctrl or circle)
+                else:
+                    self.view.toggle(idx)
+                return True
+            if idx.isValid():
+                self.view.anchor = QPersistentModelIndex(idx)
+            # обычный клик по уже выбранной плитке — снять с неё выбор (после отпускания, чтобы не мешать перетаскиванию)
             if idx.isValid() and e.type() == QEvent.MouseButtonPress and not e.modifiers()                     and self.view.selectionModel().isSelected(idx):
                 self.press = (idx, pos, self.view.selectionModel().selection())
+        elif self.own and e.type() == QEvent.MouseMove and e.buttons() & Qt.LeftButton:
+            return True
+        elif self.own and e.type() == QEvent.MouseButtonRelease and e.button() == Qt.LeftButton:
+            self.own = False
+            return True
         elif e.type() == QEvent.MouseButtonRelease and e.button() == Qt.LeftButton and getattr(self, "press", None):
             idx, pos, sel = self.press
             self.press = None
@@ -461,6 +517,10 @@ class MainWindow(QMainWindow):
         self.device = Device()
         self.bridge = Bridge()
         self.pool = ThreadPoolExecutor(2)
+        self.frame_pool = ThreadPoolExecutor(1)     # кадры видео: один поток, устаревшие запросы пропускаются
+        self.frame_req = None
+        self.frames = None                          # (ключ файла, VideoFrames) — только в frame_pool
+        self.frame_cache: dict[int, tuple] = {}     # шаг → кадр текущего видео
         self.assets: list[Asset] = []
         self.manifest: Manifest | None = None
         self.dest = self.settings.value("dest", os.path.join(os.path.expanduser("~"), "Pictures", "iPhone"))
@@ -611,6 +671,9 @@ class MainWindow(QMainWindow):
         self.pv_img.setMinimumSize(220, 220)
         pv.setMaximumWidth(380)
         pl.addWidget(self.pv_img, 1)
+        self.pv_seek = QSlider(Qt.Horizontal, minimum=0, maximum=STEPS, pageStep=1)
+        self.pv_seek.setToolTip("Кадры видео — чтобы понять ориентацию")
+        pl.addWidget(self.pv_seek)
         self.pv_name = QLabel("", objectName="pvName", wordWrap=True)
         self.pv_info = QLabel("", objectName="sub", wordWrap=True)
         self.pv_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -690,6 +753,8 @@ class MainWindow(QMainWindow):
         b.list_progress.connect(lambda d, t: self.show_empty(f"Читаю список файлов… {d} из {t}"))
         b.thumb.connect(self.on_thumb)
         b.preview.connect(self.on_preview_image)
+        b.frame.connect(self.on_frame)
+        self.pv_seek.valueChanged.connect(self.seek_frame)
         b.export_progress.connect(self.on_export_progress)
         b.export_done.connect(self.on_export_done)
         b.opened.connect(lambda path: (self.status.showMessage(""), os.startfile(path)))
@@ -991,6 +1056,12 @@ class MainWindow(QMainWindow):
 
     def show_preview(self, a: Asset | None):
         self.preview_token += 1
+        self.frame_req = None
+        self.frame_cache.clear()
+        self.pv_seek.blockSignals(True)
+        self.pv_seek.setValue(0)
+        self.pv_seek.blockSignals(False)
+        self.pv_seek.setVisible(a is not None and a.is_video)
         self.btn_open.setEnabled(a is not None)
         for b in (self.btn_rot_l, self.btn_rot_r):
             b.setEnabled(a is not None and can_rotate(a.name))
@@ -1023,8 +1094,51 @@ class MainWindow(QMainWindow):
             self.bridge.preview.emit(token, decode_pil(data, 2400))
 
     def on_preview_image(self, token, t):
-        if token == self.preview_token and t:
+        if token == self.preview_token and t and self.frame_req is None:     # обложка не затирает выбранный кадр
             self._set_preview_pixmap(QPixmap.fromImage(rgba_to_qimage(t)))
+
+    def seek_frame(self, step: int):
+        """Ничего не грузим, пока ползунок не тронули; быстрые движения оставляют только последний запрос."""
+        a = self.current_asset()
+        if a is None or not a.is_video or self.device.afc is None:
+            return
+        self.frame_req = req = (self.preview_token, step, a)
+        if step in self.frame_cache:
+            self.on_frame(self.preview_token, step, self.frame_cache[step])
+            return
+        try:
+            self.frame_pool.submit(self._load_frame, req)
+        except RuntimeError:
+            pass
+
+    def _load_frame(self, req):
+        token, step, a = req
+        if req is not self.frame_req:
+            return
+        t = None
+        try:
+            if self.frames is None or self.frames[0] != a.key:
+                if self.frames:
+                    self.frames[1].close()
+                self.frames = None
+                self.frames = (a.key, VideoFrames(
+                    lambda off, n: self.device.submit(self.device.read_range(a.path, off, n)).result(8), a.size))
+            t = self.frames[1].at(step)
+        except Exception as e:
+            self.frames = None                      # после обрыва связи открыть заново
+            dlog(f"кадр {a.name} {step}: {type(e).__name__} {e}")
+        self.bridge.frame.emit(token, step, t)
+
+    def on_frame(self, token, step, t):
+        if token != self.preview_token:
+            return
+        if t:
+            self.frame_cache[step] = t
+        if self.frame_req and self.frame_req[1] == step:
+            if t:
+                self._set_preview_pixmap(QPixmap.fromImage(rgba_to_qimage(t)))
+            else:
+                self.status.showMessage("Не удалось показать кадр этого видео", 4000)
 
     def _set_preview_pixmap(self, pm):
         self._pv_pm = pm
@@ -1369,6 +1483,11 @@ class MainWindow(QMainWindow):
 
 def selftest(out_file: str) -> None:
     """iPhoneFoto.exe --selftest <файл>: подключиться, прочитать список, записать итог (для диагностики)."""
+    try:
+        import av                       # декодер кадров видео вошёл в сборку
+        video = f"video {av.__version__}"
+    except Exception as e:
+        video = f"video FAIL {e}"
     d = Device()
     try:
         info = d.submit(d.connect()).result(30)
@@ -1380,7 +1499,7 @@ def selftest(out_file: str) -> None:
     except Exception as e:
         msg = f"FAIL {friendly_error(e)}"
     with open(out_file, "w", encoding="utf-8") as f:
-        f.write(msg + "\n")
+        f.write(f"{msg}; {video}; {update.VERSION}\n")
 
 
 def start_watchdog(window: QMainWindow, limit: float = 2.0) -> None:
@@ -1446,6 +1565,8 @@ def main():
     server.newConnection.connect(wake)
     start_watchdog(w)
     w.show()
+    if update.installed():
+        update.attach(w)
     sys.exit(app.exec())
 
 

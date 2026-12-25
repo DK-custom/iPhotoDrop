@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import struct
+import sys
+import time
 
 ROTATABLE = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".dng", ".mov", ".mp4", ".m4v"}
 
@@ -35,14 +37,56 @@ def rotate_file(path: str, q: int) -> None:
           ".heic": _heic, ".heif": _heic, ".mov": _qt, ".mp4": _qt, ".m4v": _qt}.get(ext)
     if fn is None:
         raise Unsupported(ext)
-    fn(path, q)
+    st = os.stat(path)
+    deadline = time.monotonic() + 3
+    try:
+        while True:
+            try:
+                fn(path, q)
+                break
+            except PermissionError:                       # Проводник или антивирус ненадолго заняли файл — подождать
+                if not os.access(path, os.W_OK) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.2)
+    finally:
+        if os.path.exists(path + ".rot"):                 # замена не удалась — оригинал цел, убрать черновик
+            os.remove(path + ".rot")
+    try:
+        _restore_times(path, st)
+    except OSError:
+        pass                                              # уже повёрнут; ошибка подтолкнула бы повернуть ещё раз
 
 
 def _save(path: str, data) -> None:
+    """Полностью записать рядом и только потом заменить: оригинал не портится при сбое или отключении диска."""
     tmp = path + ".rot"
     with open(tmp, "wb") as f:
         f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+def _restore_times(path: str, st) -> None:
+    """Вернуть даты создания и изменения. Дата изменения +2 с, иначе Проводник покажет старую миниатюру из кэша."""
+    mtime = st.st_mtime_ns + 2_000_000_000
+    os.utime(path, ns=(st.st_atime_ns, mtime))
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                              wintypes.DWORD, wintypes.HANDLE]
+    k.SetFileTime.argtypes = [wintypes.HANDLE] + [wintypes.LPVOID] * 3
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k.CreateFileW(path, 0x100, 7, None, 3, 0, None)   # FILE_WRITE_ATTRIBUTES, OPEN_EXISTING
+    if h == wintypes.HANDLE(-1).value:
+        return                                            # дата создания — не повод считать поворот неудачным
+    created = ctypes.c_ulonglong(st.st_birthtime_ns // 100 + 116444736000000000)
+    k.SetFileTime(h, ctypes.byref(created), None, None)
+    k.CloseHandle(h)
 
 
 def _tiff_orientation(buf, t: int):
@@ -67,6 +111,20 @@ def _patch_tiff(buf, t: int, q: int, only_if: int | None = None) -> bool:
     return True
 
 
+def _add_orientation(tiff: bytes, value: int) -> bytes:
+    """Копия IFD0 с добавленным тегом 274 дописывается в конец; прочие смещения не меняются."""
+    e = "<" if tiff[:2] == b"II" else ">"
+    ifd = struct.unpack_from(e + "I", tiff, 4)[0]
+    n = struct.unpack_from(e + "H", tiff, ifd)[0]
+    end = ifd + 2 + 12 * n
+    entries = [tiff[i:i + 12] for i in range(ifd + 2, end, 12)]
+    entries.append(struct.pack(e + "HHIHH", 274, 3, 1, value, 0))
+    entries.sort(key=lambda x: struct.unpack_from(e + "H", x)[0])
+    tiff += b"\0" * (len(tiff) % 2)
+    return (tiff[:4] + struct.pack(e + "I", len(tiff)) + tiff[8:]
+            + struct.pack(e + "H", n + 1) + b"".join(entries) + tiff[end:end + 4])
+
+
 # ---------- JPEG ----------
 def _jpeg(path, q):
     b = bytearray(open(path, "rb").read())
@@ -86,15 +144,12 @@ def _jpeg(path, q):
         if mk == 0xE1 and b[i + 4:i + 10] == b"Exif\0\0":
             if _patch_tiff(b, i + 10, q):
                 return _save(path, b)
-            # EXIF есть, но без ориентации — пересохранить с исходными таблицами квантования
-            from PIL import Image
-            im = Image.open(path)
-            ex = im.getexif()
-            ex[274] = compose(1, q)
-            im.save(path + ".rot", format="JPEG", quality="keep", subsampling="keep", exif=ex.tobytes(),
-                    icc_profile=im.info.get("icc_profile"))
-            im.close()
-            return os.replace(path + ".rot", path)
+            # EXIF есть, но без ориентации — добавить тег, не трогая остальное
+            tiff = _add_orientation(bytes(b[i + 10:i + 2 + ln]), compose(1, q))
+            if len(tiff) + 8 > 0xFFFF:
+                raise Unsupported("в EXIF нет места для ориентации")
+            b[i + 2:i + 2 + ln] = struct.pack(">H", len(tiff) + 8) + b"Exif\0\0" + tiff
+            return _save(path, b)
         i += 2 + ln
     # EXIF нет — вставить минимальный сегмент с одной ориентацией
     tiff = b"MM\0\x2a" + struct.pack(">IHHHIHHI", 8, 1, 274, 3, 1, compose(1, q), 0, 0)
@@ -105,13 +160,20 @@ def _jpeg(path, q):
 
 # ---------- PNG ----------
 def _png(path, q):
-    from PIL import Image
+    import io
+    from PIL import Image, PngImagePlugin
     with Image.open(path) as im:
+        if im.format != "PNG" or getattr(im, "n_frames", 1) > 1:
+            raise Unsupported("не PNG или анимированный PNG")
         im.load()
-        params = {k: im.info[k] for k in ("icc_profile", "dpi") if k in im.info}
+        params = {k: im.info[k] for k in ("icc_profile", "dpi", "exif", "transparency") if k in im.info}
+        text = PngImagePlugin.PngInfo()
+        for k, v in im.text.items():
+            text.add_itxt(k, str(v))
         out = im.rotate(-90 * q, expand=True)
-    out.save(path + ".rot", format="PNG", **params)
-    os.replace(path + ".rot", path)
+    buf = io.BytesIO()
+    out.save(buf, format="PNG", pnginfo=text, **params)
+    _save(path, buf.getvalue())
 
 
 # ---------- TIFF / DNG ----------
@@ -327,7 +389,7 @@ def _qt(path, q):
             raise Unsupported("нет moov")
         f.seek(moov[0])
         b = bytearray(f.read(moov[2]))
-        done = False
+        patches = []                                      # пишем только матрицы, остальной файл не трогаем
         for t, p, h, s in _boxes(b, moov[1], len(b)):
             if t != b"trak":
                 continue
@@ -346,9 +408,40 @@ def _qt(path, q):
                 ys = [bb * x / 65536 + d * y / 65536 for x, y in ((0, 0), (w, 0), (0, hh), (w, hh))]
                 m[0], m[1], m[3], m[4] = a, bb, c, d
                 m[6], m[7] = round(-min(xs) * 65536), round(-min(ys) * 65536)
-                struct.pack_into(">9i", b, mo, *m)
-                done = True
-        if not done:
+                patches.append((moov[0] + mo, struct.pack(">9i", *m)))
+        if not patches:
             raise Unsupported("нет видеодорожки")
-        f.seek(moov[0])
-        f.write(b)
+        for off, data in patches:
+            f.seek(off)
+            f.write(data)
+
+
+# ---------- вызов из меню Проводника ----------
+def explorer_main(q: int, paths: list[str]) -> int:
+    """iPhotoDrop.exe --rotate 1|3 <файлы>. Проводник запускает по процессу на файл — работаем по очереди."""
+    import ctypes
+    k, u, sh = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32"), ctypes.WinDLL("shell32")
+    k.CreateMutexW.restype = ctypes.c_void_p
+    mutex = ctypes.c_void_p(k.CreateMutexW(None, False, "iPhotoDrop-rotate"))
+    k.WaitForSingleObject(mutex, -1)
+    errors = []
+    try:
+        for path in paths:
+            try:
+                rotate_file(path, q)
+                sh.SHChangeNotify(0x2000, 0x1005, ctypes.c_wchar_p(path), None)   # обновить миниатюру
+            except PermissionError:
+                errors.append(f"{path}\nНет доступа: файл открыт в другой программе или защищён от записи.")
+            except Exception as e:
+                errors.append(f"{path}\nНе удалось повернуть: {e or type(e).__name__}")
+        if errors:
+            log = os.path.join(os.environ.get("LOCALAPPDATA", "."), "iPhoneImport", "rotate.log")
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("\n".join(errors) + "\n")
+    finally:
+        k.ReleaseMutex(mutex)
+    title = "iPhotoDrop — поворот"
+    if errors and not u.FindWindowW(None, title):          # при десятках файлов — одно окно, остальное в журнале
+        u.MessageBoxW(None, errors[0] + f"\n\nПолный список ошибок: {log}", title, 0x30)
+    return 1 if errors else 0

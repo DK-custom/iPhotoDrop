@@ -91,6 +91,7 @@ class Device:
         self.info: dict = {}
         self.afc = None          # список, миниатюры, просмотр
         self.afc_x = None        # экспорт (отдельное соединение, чтобы превью не ждали копирования)
+        self.afc_v = None        # кадры видео (открывается при первом движении ползунка)
         self._locks: dict = {}
         self._thumb_q: deque = deque()
         self._thumb_task = None
@@ -120,13 +121,13 @@ class Device:
         return self.info
 
     async def disconnect(self):
-        for afc in (self.afc, self.afc_x):
+        for afc in (self.afc, self.afc_x, self.afc_v):
             if afc is not None:
                 try:
                     await _aw(afc.close())
                 except Exception:
                     pass
-        self.afc = self.afc_x = self.lockdown = None
+        self.afc = self.afc_x = self.afc_v = self.lockdown = None
         self._locks.clear()
         self._thumb_q.clear()
 
@@ -184,6 +185,17 @@ class Device:
     async def read(self, path: str) -> bytes:
         async with self._lock(self.afc):
             return await self.afc.get_file_contents(path)
+
+    async def read_range(self, path: str, offset: int, size: int) -> bytes:
+        """Кусок файла — отдельным соединением, чтобы не задерживать миниатюры и копирование."""
+        if self.afc_v is None:
+            self.afc_v = await self._new_afc()
+        afc = self.afc_v
+        h = await afc.fopen(path)
+        try:
+            return await afc.pread(h, size, offset)
+        finally:
+            await afc.fclose(h)
 
     def request_thumb(self, asset: Asset, callback):
         """Миниатюры грузятся по одной, последние запрошенные — первыми (то, что сейчас на экране)."""

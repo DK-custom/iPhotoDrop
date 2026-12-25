@@ -59,6 +59,34 @@ rotate.rotate_file(p, 1)
 assert Image.open(p).getexif()[274] == 6 and Image.open(p).tobytes() == pix
 assert same(shown(p), expect(before, 1))
 
+# 2б. EXIF есть, но без ориентации — тег добавляется, остальное EXIF и пиксели на месте
+p = os.path.join(tmp, "noori.jpg")
+ex = Image.Exif()
+ex[271], ex[306] = "Apple", "2026:01:02 03:04:05"
+ex.get_ifd(0x8769)[36867] = "2026:01:02 03:04:05"
+sample().save(p, quality=90, exif=ex.tobytes())
+pix, before = Image.open(p).tobytes(), shown(p)
+rotate.rotate_file(p, 1)
+ex = Image.open(p).getexif()
+assert (ex[271], ex[306], ex[274]) == ("Apple", "2026:01:02 03:04:05", 6), dict(ex)
+assert ex.get_ifd(0x8769)[36867] == "2026:01:02 03:04:05"
+assert Image.open(p).tobytes() == pix and same(shown(p), expect(before, 1))
+
+# 2в. даты файла сохраняются (изменение +2 с — для миниатюр), черновик не остаётся, при ошибке файл цел
+os.utime(p, (1_600_000_000, 1_600_000_000))
+born = os.stat(p).st_birthtime
+rotate.rotate_file(p, 1)
+assert os.stat(p).st_mtime == 1_600_000_002 and abs(os.stat(p).st_birthtime - born) < 0.001
+bad = os.path.join(tmp, "bad.jpg")
+open(bad, "wb").write(b"not a jpeg")
+try:
+    rotate.rotate_file(bad, 1)
+    raise SystemExit("ожидалась ошибка")
+except rotate.Unsupported:
+    pass
+assert open(bad, "rb").read() == b"not a jpeg"
+assert not [f for f in os.listdir(tmp) if f.endswith(".rot")]
+
 # 3. PNG — поворот пикселей (PNG без потерь)
 p = os.path.join(tmp, "a.png")
 sample().save(p)
@@ -117,6 +145,22 @@ assert matrix_of(p) == (-1, 0, 0, -1, 1920, 1080), matrix_of(p)
 rotate.rotate_file(p, 2)
 assert matrix_of(p) == (1, 0, 0, 1, 0, 0)
 assert open(p, "rb").read().count(b"x" * 100) == 1
+
+# 6б. файл ненадолго занят другой программой — ждём и поворачиваем ровно один раз
+if sys.platform == "win32":
+    import ctypes
+    import threading
+    k = ctypes.WinDLL("kernel32")
+    k.CreateFileW.restype = ctypes.c_void_p
+    for name in ("a.mov", "noori.jpg"):
+        p = os.path.join(tmp, name)
+        def state():
+            return matrix_of(p)[:4] if name == "a.mov" else Image.open(p).getexif()[274]
+        was = state()
+        h = k.CreateFileW(p, 0x80000000, 1, None, 3, 0, None)     # читает и не даёт писать
+        threading.Timer(1, lambda: k.CloseHandle(ctypes.c_void_p(h))).start()
+        rotate.rotate_file(p, 1)
+        assert state() == ((0, 1, -1, 0) if name == "a.mov" else rotate.compose(was, 1)), (name, was, state())
 
 # 7. что умеем поворачивать
 assert rotate.can_rotate("IMG_1.HEIC") and rotate.can_rotate("a.mov") and not rotate.can_rotate("a.gif")

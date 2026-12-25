@@ -26,7 +26,7 @@ Windows-приложение для просмотра и копирования
 - «Устройства Apple» требуют 19045+ (22H2); на более старых Windows 10 setup-deps ставит iTunes (winget Apple.iTunes, иначе apple.com). Ветка не проверена.
 
 ## Сборка
-- `powershell -File build.ps1` → `dist-installer\iPhotoDrop-Setup-1.1.0.exe` (~51 МБ; exe-папка 183 МБ). Inno Setup 6 — `%LOCALAPPDATA%\Programs\Inno Setup 6`.
+- `powershell -File build.ps1` → `dist-installer\iPhotoDrop-Setup-1.3.1.exe` (~51 МБ; exe-папка 183 МБ). Inno Setup 6 — `%LOCALAPPDATA%\Programs\Inno Setup 6`.
 - Установщик (`installer\iPhotoDrop.iss`): приложение в Program Files, ярлыки, `setup-deps.ps1 -Mode driver` (админ; пропуск, если драйвер Apple USBDevice уже есть) и `-Mode appledevices` (от пользователя; winget msstore, иначе страница Store). Лог: `%TEMP%\iPhotoDrop-setup.log`. setup-deps.ps1 хранить в UTF-8 с BOM (PS 5.1).
 - Проверено 2026-12-07: тихая установка, ярлык, `iPhotoDrop.exe --selftest` из Program Files читает iPhone.
 - Не проверено: ветки «драйвера нет» и «Apple Devices нет» (на этом ПК всё уже стоит) — проверить на чистой машине.
@@ -50,3 +50,24 @@ Windows-приложение для просмотра и копирования
 - Служба «Устройств Apple» — не служба Windows, а startup task AppleMobileDeviceLauncher.exe (стартует при входе в Windows). Состояние: HKCU\Software\Classes\Local Settings\...\AppModel\SystemAppData\AppleInc.AppleDevices_nzyj5cx40ttqa\AppleInc.AppleDevices.AppleMobileDeviceLauncher, State 0/1 — выключена, 2 — включена. iPhotoDrop (`ensure_apple_autostart`) и setup-deps включают её. Окно «Устройств Apple» не открываем (просьба пользователя); если служба не запущена — сообщение «войдите в Windows снова». Проверено: exe из WindowsApps напрямую — Access denied; алиас AMPDevicesAgent службу не поднимает; открытие приложения поднимает за 3–7 с. После принудительного убийства службы уже подключённый iPhone не виден до переподключения кабеля.
 - iTunes: setup-deps (-Mode driver) ставит службе Apple Mobile Device Service автозапуск.
 - Метка Ctrl+C/V удаляется сразу после копирования, буфер очищается (повторная вставка в другую папку — снова Ctrl+C). Метки удаляются с повторами (remove_soon); копии кнопки «Открыть» удаляются при закрытии и при запуске (cleanup_temp).
+
+## Поворот файлов на диске через Проводник (2026-12-25)
+- Меню правой кнопки: ключи HKLM `SystemFileAssociations\.<ext>\shell\iPhotoDrop.1Right|2Left` в секции [Registry] установщика → `iPhotoDrop.exe --rotate 1|3 "%1"` → `rotate.explorer_main` (выполняется до загрузки Qt). Список расширений в .iss держать равным ROTATABLE.
+- Проводник запускает процесс на каждый файл; очередь — именованный мьютекс, окно ошибки одно, остальное в `%LOCALAPPDATA%\iPhoneImport\rotate.log`.
+- Здесь файл может быть единственной копией: запись через `.rot` + fsync + замена, в MOV пишутся только 36 байт матрицы, EXIF без тега ориентации дополняется без пересжатия. Даты сохраняются, изменение +2 с (обновление миниатюры).
+- В Windows 11 пункт — в «Показать дополнительные параметры»: в короткое меню пускают только подписанный пакет с IExplorerCommand, не делали.
+- Проверено на собранном exe настоящим вызовом пункта (временные ключи HKCU): MP4, PNG, 21 JPEG разом. Не проверено: внешний диск exFAT. Установка 1.2.0 и меню работают у пользователя.
+- 1.2.1: занятый файл (PermissionError) — повторы до 3 с в `rotate_file`; даты восстанавливаются вне повторов, чтобы не повернуть дважды.
+
+## Кадры видео и обновление (1.3.0, 2026-12-25)
+- `app/frames.py`: PyAV поверх «файла по требованию» (блоки 512 КБ, `Device.read_range`, отдельное соединение AFC). До движения ползунка ничего не читается; один поток, устаревшие запросы пропускаются; берётся опорный кадр. На iPhone по USB ещё не проверено (только локальный файл и поддельное устройство).
+- `app/update.py`: VERSION — единственный номер версии (build.ps1 передаёт его в ISCC). Релиз на GitHub: тег `vX.Y.Z`, файл `iPhotoDrop-Setup-X.Y.Z.exe`; SHA-256 берётся из поля digest API, без него обновление не предлагается. Проверка только в собранном exe.
+- Приложение само не закрывается: это делает установщик (`/SILENT /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /UPDATE=1`) после разрешения Windows, затем открывает новую версию; setup-deps при /UPDATE=1 пропускается. Загрузчик Inno — asInvoker, права просит сам; запускать его через runas нельзя: новая версия открылась бы с правами администратора и перетаскивание в Проводник сломалось бы.
+- Проверено на тестовой копии установщика без прав админа: старое окно закрыто, файлы заменены, новое открыто. Не проверено: полный путь через настоящий релиз и отказ в окне UAC.
+
+## Выделение (1.3.1)
+- Клики с Ctrl/Shift и по кружку обрабатывает `CheckClicks` (Qt их не видит до отпускания кнопки), Shift+стрелки — `GridView.keyPressEvent`; точка отсчёта общая — `GridView.anchor`. Причина: Qt при сдвиге мыши на 10+ px во время Shift/Ctrl+клика сбрасывал выбор. Из-за этого перетаскивание с зажатым Ctrl/Shift не начинается — тащить без клавиш.
+- Тест без iPhone: `tests/select_e2e.py`.
+
+## Выпуск
+- Поднять VERSION в `app/update.py` → `build.ps1` → коммит → `gh release create vX.Y.Z dist-installer/github/iPhotoDrop-Setup-X.Y.Z.exe`. На GitHub — только файл из `dist-installer\github` (без проприетарного драйвера Apple); в `dist-installer` лежит полный, для себя.
